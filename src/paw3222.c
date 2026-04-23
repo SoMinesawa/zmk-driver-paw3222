@@ -68,6 +68,8 @@ LOG_MODULE_REGISTER(paw32xx, CONFIG_ZMK_LOG_LEVEL);
 #define PAW32XX_DATA_SIZE_BITS 8
 
 #define RESET_DELAY_MS 2
+#define POWER_OFF_DELAY_MS 100
+#define POWER_ON_DELAY_MS 1000
 
 #define RES_STEP 38
 #define RES_MIN (16 * RES_STEP)
@@ -261,6 +263,46 @@ static int paw32xx_force_cs(const struct device *dev, bool force_low) {
 
     return 0;
 }
+
+#if DT_INST_NODE_HAS_PROP(0, power_gpios)
+static int paw32xx_power_cycle(const struct device *dev) {
+    const struct paw32xx_config *cfg = dev->config;
+    int ret;
+
+    if (!gpio_is_ready_dt(&cfg->power_gpio)) {
+        LOG_ERR("%s is not ready", cfg->power_gpio.port->name);
+        return -ENODEV;
+    }
+
+    ret = paw32xx_force_cs(dev, false);
+    if (ret < 0) {
+        return ret;
+    }
+
+    ret = gpio_pin_configure_dt(&cfg->power_gpio, GPIO_OUTPUT_INACTIVE);
+    if (ret < 0) {
+        LOG_ERR("Power pin configuration failed: %d", ret);
+        return ret;
+    }
+
+    k_sleep(K_MSEC(POWER_OFF_DELAY_MS));
+
+    ret = gpio_pin_set_dt(&cfg->power_gpio, 1);
+    if (ret < 0) {
+        LOG_ERR("Power pin set failed: %d", ret);
+        return ret;
+    }
+
+    k_sleep(K_MSEC(POWER_ON_DELAY_MS));
+
+    ret = paw32xx_force_cs(dev, false);
+    if (ret < 0) {
+        return ret;
+    }
+
+    return 0;
+}
+#endif
 
 // Define a custom sign_extend function to avoid conflict with Zephyr's implementation
 static inline int32_t _sign_extend(uint32_t value, uint8_t index) {
@@ -538,7 +580,14 @@ static int paw32xx_configure(const struct device *dev) {
             if (retry_count == 0) {
                 return ret;
             }
+#if DT_INST_NODE_HAS_PROP(0, power_gpios)
+            ret = paw32xx_power_cycle(dev);
+            if (ret < 0) {
+                return ret;
+            }
+#else
             k_sleep(K_MSEC(100)); // Wait before retrying
+#endif
             continue;
         }
 
@@ -549,22 +598,13 @@ static int paw32xx_configure(const struct device *dev) {
                 return -ENODEV; // Device not ready after retries
             }
 #if DT_INST_NODE_HAS_PROP(0, power_gpios)
-            // reboot
-            ret = paw32xx_force_cs(dev, true);
+            ret = paw32xx_power_cycle(dev);
             if (ret < 0) {
                 return ret;
             }
-
-            gpio_pin_set_dt(&cfg->power_gpio, 0);
-            k_sleep(K_MSEC(50)); // Wait before retrying
-            gpio_pin_set_dt(&cfg->power_gpio, 1);
-
-            ret = paw32xx_force_cs(dev, false);
-            if (ret < 0) {
-                return ret;
-            }
-#endif
+#else
             k_sleep(K_MSEC(100)); // Wait before retrying
+#endif
             continue;
         }
         else {
@@ -619,39 +659,9 @@ static int paw32xx_init(const struct device *dev) {
 
 #if DT_INST_NODE_HAS_PROP(0, power_gpios)
     // Initialize power GPIO if defined
-    if (gpio_is_ready_dt(&cfg->power_gpio)) {
-        ret = paw32xx_force_cs(dev, true);
-        if (ret != 0) {
-            return ret;
-        }
-
-        // Configure as output but start with power OFF
-        ret = gpio_pin_configure_dt(&cfg->power_gpio, GPIO_OUTPUT_INACTIVE);
-        if (ret != 0) {
-            LOG_ERR("Power pin configuration failed: %d", ret);
-            return ret;
-        }
-
-        // Wait 0.01 seconds before turning on power
-        k_sleep(K_MSEC(10));
-
-        // Now turn on power
-        ret = gpio_pin_set_dt(&cfg->power_gpio, 1);
-        if (ret != 0) {
-            LOG_ERR("Power pin set failed: %d", ret);
-            return ret;
-        }
-
-        // Wait for power stabilization
-        k_sleep(K_MSEC(500));
-
-        ret = paw32xx_force_cs(dev, false);
-        if (ret != 0) {
-            return ret;
-        }
-
-        // Wait for power stabilization
-        k_sleep(K_MSEC(50));
+    ret = paw32xx_power_cycle(dev);
+    if (ret != 0) {
+        return ret;
     }
 #endif
 
@@ -740,12 +750,15 @@ static int paw32xx_pm_action(const struct device *dev, enum pm_device_action act
     case PM_DEVICE_ACTION_RESUME:
 
 #if DT_INST_NODE_HAS_PROP(0, power_gpios)
-        gpio_pin_configure_dt(&cfg->power_gpio, GPIO_OUTPUT_INACTIVE);
-        k_sleep(K_MSEC(10));
-        gpio_pin_set_dt(&cfg->power_gpio, 1);
-        k_sleep(K_MSEC(500));
+        ret = paw32xx_power_cycle(dev);
+        if (ret < 0) {
+            return ret;
+        }
 
-        paw32xx_configure(dev);
+        ret = paw32xx_configure(dev);
+        if (ret < 0) {
+            return ret;
+        }
 #endif
 
         val = 0;
