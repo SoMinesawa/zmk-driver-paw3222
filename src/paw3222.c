@@ -389,44 +389,22 @@ static int paw32xx_update_reg(const struct device *dev, uint8_t addr, uint8_t ma
 }
 
 static int paw32xx_read_xy(const struct device *dev, int16_t *x, int16_t *y) {
-    const struct paw32xx_config *cfg = dev->config;
+    uint8_t x_raw;
+    uint8_t y_raw;
     int ret;
 
-    uint8_t tx_data[] = {
-        PAW32XX_DELTA_X,
-        0xff,
-        PAW32XX_DELTA_Y,
-        0xff,
-    };
-    uint8_t rx_data[sizeof(tx_data)];
-
-    const struct spi_buf tx_buf = {
-        .buf = tx_data,
-        .len = sizeof(tx_data),
-    };
-    const struct spi_buf_set tx = {
-        .buffers = &tx_buf,
-        .count = 1,
-    };
-
-    struct spi_buf rx_buf = {
-        .buf = rx_data,
-        .len = sizeof(rx_data),
-    };
-    const struct spi_buf_set rx = {
-        .buffers = &rx_buf,
-        .count = 1,
-    };
-
-    paw32xx_spi_transaction_begin(dev);
-    ret = spi_transceive_dt(&cfg->spi, &tx, &rx);
-    paw32xx_spi_transaction_end(dev);
+    ret = paw32xx_read_reg(dev, PAW32XX_DELTA_X, &x_raw);
     if (ret < 0) {
         return ret;
     }
 
-    *x = rx_data[1];
-    *y = rx_data[3];
+    ret = paw32xx_read_reg(dev, PAW32XX_DELTA_Y, &y_raw);
+    if (ret < 0) {
+        return ret;
+    }
+
+    *x = x_raw;
+    *y = y_raw;
 
     *x = _sign_extend(*x, PAW32XX_DATA_SIZE_BITS - 1);
     *y = _sign_extend(*y, PAW32XX_DATA_SIZE_BITS - 1);
