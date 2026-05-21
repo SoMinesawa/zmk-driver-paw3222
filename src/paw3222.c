@@ -72,6 +72,9 @@ LOG_MODULE_REGISTER(paw32xx, CONFIG_ZMK_LOG_LEVEL);
 #define POWER_ON_DELAY_MS 1000
 #define DIAG_INITIAL_EVENTS 32
 #define DIAG_PERIODIC_EVENTS 128
+#define DIAG_STATUS_DELAY_MS 5000
+#define DIAG_STATUS_INTERVAL_MS 5000
+#define DIAG_STATUS_MAX_REPORTS 12
 
 #define RES_STEP 38
 #define RES_MIN (16 * RES_STEP)
@@ -88,12 +91,14 @@ struct paw32xx_config {
 struct paw32xx_data {
     const struct device *dev;
     struct k_work motion_work;
+    struct k_work_delayable diag_work;
     struct gpio_callback motion_cb;
     struct k_timer motion_timer; // Add timer for delayed motion checking
     uint32_t motion_irq_count;
     uint32_t motion_work_count;
     uint32_t motion_sample_count;
     uint32_t no_motion_count;
+    uint32_t diag_report_count;
 #if defined(CONFIG_SOC_SERIES_NRF52X)
     NRF_SPIM_Type *spim;
     uint32_t spim_mosi_psel;
@@ -529,6 +534,42 @@ static void paw32xx_motion_handler(const struct device *gpio_dev, struct gpio_ca
     k_work_submit(&data->motion_work);
 }
 
+static void paw32xx_diag_work_handler(struct k_work *work) {
+    struct k_work_delayable *dwork = CONTAINER_OF(work, struct k_work_delayable, work);
+    struct paw32xx_data *data = CONTAINER_OF(dwork, struct paw32xx_data, diag_work);
+    const struct device *dev = data->dev;
+    const struct paw32xx_config *cfg = dev->config;
+    uint8_t product_id = 0;
+    uint8_t motion = 0;
+    int product_ret;
+    int motion_ret;
+    int irq_pin = -ENODEV;
+    int power_pin = -ENODEV;
+
+    if (gpio_is_ready_dt(&cfg->irq_gpio)) {
+        irq_pin = gpio_pin_get_dt(&cfg->irq_gpio);
+    }
+
+    if (cfg->power_gpio.port != NULL && gpio_is_ready_dt(&cfg->power_gpio)) {
+        power_pin = gpio_pin_get_dt(&cfg->power_gpio);
+    }
+
+    product_ret = paw32xx_read_reg(dev, PAW32XX_PRODUCT_ID1, &product_id);
+    motion_ret = paw32xx_read_reg(dev, PAW32XX_MOTION, &motion);
+
+    data->diag_report_count++;
+    LOG_INF("PAW3222 diag status: report=%u pid_ret=%d pid=0x%02x motion_ret=%d motion=0x%02x "
+            "irq_pin=%d power_pin=%d irq=%u work=%u sample=%u no_motion=%u",
+            (unsigned int)data->diag_report_count, product_ret, product_id, motion_ret, motion,
+            irq_pin, power_pin, (unsigned int)data->motion_irq_count,
+            (unsigned int)data->motion_work_count, (unsigned int)data->motion_sample_count,
+            (unsigned int)data->no_motion_count);
+
+    if (data->diag_report_count < DIAG_STATUS_MAX_REPORTS) {
+        k_work_schedule(&data->diag_work, K_MSEC(DIAG_STATUS_INTERVAL_MS));
+    }
+}
+
 int paw32xx_set_resolution(const struct device *dev, uint16_t res_cpi) {
     uint8_t val;
     int ret;
@@ -699,6 +740,7 @@ static int paw32xx_init(const struct device *dev) {
     data->dev = dev;
 
     k_work_init(&data->motion_work, paw32xx_motion_work_handler);
+    k_work_init_delayable(&data->diag_work, paw32xx_diag_work_handler);
     // Initialize the timer for delayed motion checks
     k_timer_init(&data->motion_timer, paw32xx_motion_timer_handler, NULL);
 
@@ -749,6 +791,7 @@ static int paw32xx_init(const struct device *dev) {
     }
 
     LOG_INF("PAW3222 init complete");
+    k_work_schedule(&data->diag_work, K_MSEC(DIAG_STATUS_DELAY_MS));
 
     return 0;
 }
@@ -756,6 +799,7 @@ static int paw32xx_init(const struct device *dev) {
 #ifdef CONFIG_PM_DEVICE
 static int paw32xx_pm_action(const struct device *dev, enum pm_device_action action) {
     const struct paw32xx_config *cfg = dev->config;
+    struct paw32xx_data *data = dev->data;
     int ret;
     uint8_t val;
 
@@ -785,7 +829,6 @@ static int paw32xx_pm_action(const struct device *dev, enum pm_device_action act
         // Power off the device
         gpio_pin_configure_dt(&cfg->spi.config.cs.gpio, GPIO_INPUT | GPIO_PULL_DOWN);
 #if defined(CONFIG_SOC_SERIES_NRF52X)
-        struct paw32xx_data *data = dev->data;
         nrf_gpio_cfg_input(paw32xx_nrf52_psel_to_pin(data->spim_miso_psel), NRF_GPIO_PIN_PULLDOWN);
         nrf_gpio_cfg_input(paw32xx_nrf52_psel_to_pin(data->spim_sclk_psel), NRF_GPIO_PIN_PULLDOWN);
 #endif
@@ -828,6 +871,8 @@ static int paw32xx_pm_action(const struct device *dev, enum pm_device_action act
             LOG_ERR("Failed to enable IRQ interrupt: %d", ret);
             return ret;
         }
+        data->diag_report_count = 0;
+        k_work_schedule(&data->diag_work, K_MSEC(DIAG_STATUS_DELAY_MS));
         break;
 
     default:
