@@ -70,6 +70,8 @@ LOG_MODULE_REGISTER(paw32xx, CONFIG_ZMK_LOG_LEVEL);
 #define RESET_DELAY_MS 2
 #define POWER_OFF_DELAY_MS 100
 #define POWER_ON_DELAY_MS 1000
+#define DIAG_INITIAL_EVENTS 32
+#define DIAG_PERIODIC_EVENTS 128
 
 #define RES_STEP 38
 #define RES_MIN (16 * RES_STEP)
@@ -88,6 +90,10 @@ struct paw32xx_data {
     struct k_work motion_work;
     struct gpio_callback motion_cb;
     struct k_timer motion_timer; // Add timer for delayed motion checking
+    uint32_t motion_irq_count;
+    uint32_t motion_work_count;
+    uint32_t motion_sample_count;
+    uint32_t no_motion_count;
 #if defined(CONFIG_SOC_SERIES_NRF52X)
     NRF_SPIM_Type *spim;
     uint32_t spim_mosi_psel;
@@ -97,6 +103,10 @@ struct paw32xx_data {
     bool spim_miso_psel_saved;
 #endif
 };
+
+static bool paw32xx_diag_should_log(uint32_t count) {
+    return count <= DIAG_INITIAL_EVENTS || (count % DIAG_PERIODIC_EVENTS) == 0;
+}
 
 #define PAW32XX_NRF_PSEL_CONNECT_BIT BIT(31)
 #define PAW32XX_NRF_PSEL_PIN_MASK GENMASK(4, 0)
@@ -269,6 +279,8 @@ static int paw32xx_power_cycle(const struct device *dev) {
     const struct paw32xx_config *cfg = dev->config;
     int ret;
 
+    LOG_INF("PAW3222 power cycle start");
+
     if (!gpio_is_ready_dt(&cfg->power_gpio)) {
         LOG_ERR("%s is not ready", cfg->power_gpio.port->name);
         return -ENODEV;
@@ -299,6 +311,8 @@ static int paw32xx_power_cycle(const struct device *dev) {
     if (ret < 0) {
         return ret;
     }
+
+    LOG_INF("PAW3222 power cycle complete");
 
     return 0;
 }
@@ -443,13 +457,27 @@ static void paw32xx_motion_work_handler(struct k_work *work) {
     int16_t x, y;
     int ret;
 
+    data->motion_work_count++;
+    if (paw32xx_diag_should_log(data->motion_work_count)) {
+        LOG_INF("PAW3222 motion work: count=%u irq=%u irq_pin=%d",
+                (unsigned int)data->motion_work_count, (unsigned int)data->motion_irq_count,
+                gpio_pin_get_dt(&cfg->irq_gpio));
+    }
+
     ret = paw32xx_read_reg(dev, PAW32XX_MOTION, &val);
     if (ret < 0) {
+        LOG_ERR("PAW3222 motion register read failed: %d; re-enabling IRQ", ret);
         paw32xx_interrupt_enable(dev);
         return;
     }
 
     if ((val & MOTION_STATUS_MOTION) == 0x00) {
+        data->no_motion_count++;
+        if (paw32xx_diag_should_log(data->no_motion_count)) {
+            LOG_INF("PAW3222 no motion: count=%u motion=0x%02x irq_pin=%d",
+                    (unsigned int)data->no_motion_count, val, gpio_pin_get_dt(&cfg->irq_gpio));
+        }
+
         // No motion detected, re-enable interrupts and wait for next interrupt
         paw32xx_interrupt_enable(dev);
 
@@ -460,8 +488,16 @@ static void paw32xx_motion_work_handler(struct k_work *work) {
 
     ret = paw32xx_read_xy(dev, &x, &y);
     if (ret < 0) {
+        LOG_ERR("PAW3222 delta read failed: %d; re-enabling IRQ", ret);
         paw32xx_interrupt_enable(dev);
         return;
+    }
+
+    data->motion_sample_count++;
+    if (paw32xx_diag_should_log(data->motion_sample_count)) {
+        LOG_INF("PAW3222 sample: count=%u irq=%u work=%u motion=0x%02x x=%d y=%d irq_pin=%d",
+                (unsigned int)data->motion_sample_count, (unsigned int)data->motion_irq_count,
+                (unsigned int)data->motion_work_count, val, x, y, gpio_pin_get_dt(&cfg->irq_gpio));
     }
 
     LOG_DBG("x=%4d y=%4d", x, y);
@@ -480,6 +516,8 @@ static void paw32xx_motion_handler(const struct device *gpio_dev, struct gpio_ca
 
     ARG_UNUSED(gpio_dev);
     ARG_UNUSED(pins);
+
+    data->motion_irq_count++;
 
     // Disable interrupts while timer is active
     paw32xx_interrupt_disable(dev);
@@ -549,14 +587,17 @@ int paw32xx_force_awake(const struct device *dev, bool enable) {
 
 static int paw32xx_configure(const struct device *dev) {
     const struct paw32xx_config *cfg = dev->config;
-    uint8_t val;
+    uint8_t val = 0;
     int ret;
     int retry_count = 10;
+
+    LOG_INF("PAW3222 configure start");
 
     // Check if the device is ready
     while (retry_count--) {
         ret = paw32xx_read_reg(dev, PAW32XX_PRODUCT_ID1, &val);
         if (ret < 0) {
+            LOG_WRN("PAW3222 product id read failed: ret=%d retries_left=%d", ret, retry_count);
             if (retry_count == 0) {
                 return ret;
             }
@@ -588,28 +629,46 @@ static int paw32xx_configure(const struct device *dev) {
             continue;
         }
         else {
+            LOG_INF("PAW3222 product id ok: 0x%02x", val);
             break; // Device is ready
         }
     }
 
     ret = paw32xx_update_reg(dev, PAW32XX_CONFIGURATION, CONFIGURATION_RESET, CONFIGURATION_RESET);
     if (ret < 0) {
+        LOG_ERR("PAW3222 reset command failed: %d", ret);
         return ret;
     }
 
     k_sleep(K_MSEC(RESET_DELAY_MS));
 
     if (cfg->res_cpi > 0) {
-        paw32xx_set_resolution(dev, cfg->res_cpi);
+        ret = paw32xx_set_resolution(dev, cfg->res_cpi);
+        if (ret < 0) {
+            LOG_ERR("PAW3222 set resolution failed: %d", ret);
+        } else {
+            LOG_INF("PAW3222 resolution set: %d cpi", cfg->res_cpi);
+        }
     }
 
-    paw32xx_force_awake(dev, cfg->force_awake);
+    ret = paw32xx_force_awake(dev, cfg->force_awake);
+    if (ret < 0) {
+        LOG_ERR("PAW3222 force awake configure failed: %d", ret);
+    } else {
+        LOG_INF("PAW3222 force_awake=%d configured", cfg->force_awake);
+    }
 
     // Dummy reads to clear any residual data
-    paw32xx_read_reg(dev, PAW32XX_MOTION, &val);
-    paw32xx_read_reg(dev, PAW32XX_DELTA_X, &val);
-    paw32xx_read_reg(dev, PAW32XX_DELTA_Y, &val);
-    paw32xx_read_reg(dev, PAW32XX_DELTA_XY_HI, &val);
+    ret = paw32xx_read_reg(dev, PAW32XX_MOTION, &val);
+    LOG_INF("PAW3222 dummy motion read: ret=%d val=0x%02x", ret, val);
+    ret = paw32xx_read_reg(dev, PAW32XX_DELTA_X, &val);
+    LOG_INF("PAW3222 dummy x read: ret=%d val=0x%02x", ret, val);
+    ret = paw32xx_read_reg(dev, PAW32XX_DELTA_Y, &val);
+    LOG_INF("PAW3222 dummy y read: ret=%d val=0x%02x", ret, val);
+    ret = paw32xx_read_reg(dev, PAW32XX_DELTA_XY_HI, &val);
+    LOG_INF("PAW3222 dummy xy_hi read: ret=%d val=0x%02x", ret, val);
+
+    LOG_INF("PAW3222 configure complete");
 
     return 0;
 }
@@ -618,6 +677,12 @@ static int paw32xx_init(const struct device *dev) {
     const struct paw32xx_config *cfg = dev->config;
     struct paw32xx_data *data = dev->data;
     int ret;
+
+    LOG_INF("PAW3222 init start: spi=%s irq=%s/%u power=%s/%u", cfg->spi.bus->name,
+            cfg->irq_gpio.port ? cfg->irq_gpio.port->name : "none",
+            (unsigned int)cfg->irq_gpio.pin,
+            cfg->power_gpio.port ? cfg->power_gpio.port->name : "none",
+            (unsigned int)cfg->power_gpio.pin);
 
     if (!spi_is_ready_dt(&cfg->spi)) {
         LOG_ERR("%s is not ready", cfg->spi.bus->name);
@@ -675,12 +740,15 @@ static int paw32xx_init(const struct device *dev) {
         LOG_ERR("Motion interrupt configuration failed: %d", ret);
         return ret;
     }
+    LOG_INF("PAW3222 motion IRQ enabled");
 
     ret = pm_device_runtime_enable(dev);
     if (ret < 0) {
         LOG_ERR("Failed to enable runtime power management: %d", ret);
         return ret;
     }
+
+    LOG_INF("PAW3222 init complete");
 
     return 0;
 }
