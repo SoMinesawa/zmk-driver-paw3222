@@ -445,6 +445,7 @@ static void paw32xx_motion_work_handler(struct k_work *work) {
 
     ret = paw32xx_read_reg(dev, PAW32XX_MOTION, &val);
     if (ret < 0) {
+        paw32xx_interrupt_enable(dev);
         return;
     }
 
@@ -459,6 +460,7 @@ static void paw32xx_motion_work_handler(struct k_work *work) {
 
     ret = paw32xx_read_xy(dev, &x, &y);
     if (ret < 0) {
+        paw32xx_interrupt_enable(dev);
         return;
     }
 
