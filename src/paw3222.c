@@ -784,11 +784,7 @@ static int paw32xx_init(const struct device *dev) {
     }
     LOG_INF("PAW3222 motion IRQ enabled");
 
-    ret = pm_device_runtime_enable(dev);
-    if (ret < 0) {
-        LOG_ERR("Failed to enable runtime power management: %d", ret);
-        return ret;
-    }
+    LOG_INF("PAW3222 runtime power management disabled");
 
     LOG_INF("PAW3222 init complete");
     k_work_schedule(&data->diag_work, K_MSEC(DIAG_STATUS_DELAY_MS));
