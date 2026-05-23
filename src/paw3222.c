@@ -676,12 +676,6 @@ static int paw32xx_init(const struct device *dev) {
         return ret;
     }
 
-    ret = pm_device_runtime_enable(dev);
-    if (ret < 0) {
-        LOG_ERR("Failed to enable runtime power management: %d", ret);
-        return ret;
-    }
-
     return 0;
 }
 
