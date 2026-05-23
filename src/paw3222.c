@@ -92,6 +92,7 @@ struct paw32xx_data {
     const struct device *dev;
     struct k_work motion_work;
     struct k_work_delayable diag_work;
+    struct k_work_delayable poll_work;
     struct gpio_callback motion_cb;
     struct k_timer motion_timer; // Add timer for delayed motion checking
     uint32_t motion_irq_count;
@@ -99,6 +100,7 @@ struct paw32xx_data {
     uint32_t motion_sample_count;
     uint32_t no_motion_count;
     uint32_t diag_report_count;
+    uint32_t poll_count;
 #if defined(CONFIG_SOC_SERIES_NRF52X)
     NRF_SPIM_Type *spim;
     uint32_t spim_mosi_psel;
@@ -454,6 +456,25 @@ static void paw32xx_motion_timer_handler(struct k_timer *timer) {
     k_work_submit(&data->motion_work);
 }
 
+#if IS_ENABLED(CONFIG_PAW3222_DIAG_FORCE_POLLING)
+static void paw32xx_poll_work_handler(struct k_work *work) {
+    struct k_work_delayable *dwork = CONTAINER_OF(work, struct k_work_delayable, work);
+    struct paw32xx_data *data = CONTAINER_OF(dwork, struct paw32xx_data, poll_work);
+    const struct paw32xx_config *cfg = data->dev->config;
+
+    data->poll_count++;
+    if (paw32xx_diag_should_log(data->poll_count)) {
+        LOG_INF("PAW3222 force poll: count=%u irq=%u work=%u sample=%u irq_pin=%d",
+                (unsigned int)data->poll_count, (unsigned int)data->motion_irq_count,
+                (unsigned int)data->motion_work_count, (unsigned int)data->motion_sample_count,
+                gpio_pin_get_dt(&cfg->irq_gpio));
+    }
+
+    k_work_submit(&data->motion_work);
+    k_work_schedule(&data->poll_work, K_MSEC(CONFIG_PAW3222_DIAG_POLL_INTERVAL_MS));
+}
+#endif
+
 static void paw32xx_motion_work_handler(struct k_work *work) {
     struct paw32xx_data *data = CONTAINER_OF(work, struct paw32xx_data, motion_work);
     const struct device *dev = data->dev;
@@ -559,11 +580,11 @@ static void paw32xx_diag_work_handler(struct k_work *work) {
 
     data->diag_report_count++;
     LOG_INF("PAW3222 diag status: report=%u pid_ret=%d pid=0x%02x motion_ret=%d motion=0x%02x "
-            "irq_pin=%d power_pin=%d irq=%u work=%u sample=%u no_motion=%u",
+            "irq_pin=%d power_pin=%d irq=%u work=%u sample=%u no_motion=%u poll=%u",
             (unsigned int)data->diag_report_count, product_ret, product_id, motion_ret, motion,
             irq_pin, power_pin, (unsigned int)data->motion_irq_count,
             (unsigned int)data->motion_work_count, (unsigned int)data->motion_sample_count,
-            (unsigned int)data->no_motion_count);
+            (unsigned int)data->no_motion_count, (unsigned int)data->poll_count);
 
     if (data->diag_report_count < DIAG_STATUS_MAX_REPORTS) {
         k_work_schedule(&data->diag_work, K_MSEC(DIAG_STATUS_INTERVAL_MS));
@@ -741,6 +762,9 @@ static int paw32xx_init(const struct device *dev) {
 
     k_work_init(&data->motion_work, paw32xx_motion_work_handler);
     k_work_init_delayable(&data->diag_work, paw32xx_diag_work_handler);
+#if IS_ENABLED(CONFIG_PAW3222_DIAG_FORCE_POLLING)
+    k_work_init_delayable(&data->poll_work, paw32xx_poll_work_handler);
+#endif
     // Initialize the timer for delayed motion checks
     k_timer_init(&data->motion_timer, paw32xx_motion_timer_handler, NULL);
 
@@ -787,6 +811,11 @@ static int paw32xx_init(const struct device *dev) {
     LOG_INF("PAW3222 runtime power management disabled");
 
     LOG_INF("PAW3222 init complete");
+#if IS_ENABLED(CONFIG_PAW3222_DIAG_FORCE_POLLING)
+    LOG_INF("PAW3222 force polling enabled: interval=%d ms",
+            CONFIG_PAW3222_DIAG_POLL_INTERVAL_MS);
+    k_work_schedule(&data->poll_work, K_MSEC(CONFIG_PAW3222_DIAG_POLL_INTERVAL_MS));
+#endif
     k_work_schedule(&data->diag_work, K_MSEC(DIAG_STATUS_DELAY_MS));
 
     return 0;

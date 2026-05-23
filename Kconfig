@@ -4,3 +4,18 @@ menuconfig PAW3222
   select SPI
     help
       Enable PAW3222 mouse optical sensor.
+
+if PAW3222
+
+config PAW3222_DIAG_FORCE_POLLING
+    bool "Force PAW3222 polling for diagnostics"
+    help
+      Poll the PAW3222 motion register periodically instead of relying only on
+      the motion IRQ. This is intended for diagnostics and increases power use.
+
+config PAW3222_DIAG_POLL_INTERVAL_MS
+    int "PAW3222 diagnostic polling interval in milliseconds"
+    default 15
+    depends on PAW3222_DIAG_FORCE_POLLING
+
+endif
