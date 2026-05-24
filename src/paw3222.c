@@ -93,6 +93,7 @@ struct paw32xx_data {
     struct k_work motion_work;
     struct k_work_delayable diag_work;
     struct k_work_delayable poll_work;
+    struct k_work_delayable reinit_work;
     struct gpio_callback motion_cb;
     struct k_timer motion_timer; // Add timer for delayed motion checking
     uint32_t motion_irq_count;
@@ -101,6 +102,7 @@ struct paw32xx_data {
     uint32_t no_motion_count;
     uint32_t diag_report_count;
     uint32_t poll_count;
+    uint32_t reinit_count;
 #if defined(CONFIG_SOC_SERIES_NRF52X)
     NRF_SPIM_Type *spim;
     uint32_t spim_mosi_psel;
@@ -735,6 +737,62 @@ static int paw32xx_configure(const struct device *dev) {
     return 0;
 }
 
+#if IS_ENABLED(CONFIG_PAW3222_DIAG_DELAYED_REINIT)
+static void paw32xx_reinit_work_handler(struct k_work *work) {
+    struct k_work_delayable *dwork = CONTAINER_OF(work, struct k_work_delayable, work);
+    struct paw32xx_data *data = CONTAINER_OF(dwork, struct paw32xx_data, reinit_work);
+    const struct device *dev = data->dev;
+    const struct paw32xx_config *cfg = dev->config;
+    uint8_t product_id = 0;
+    uint8_t motion = 0;
+    int ret;
+
+    data->reinit_count++;
+    LOG_INF("PAW3222 delayed reinit start: count=%u irq_pin=%d power_pin=%d",
+            (unsigned int)data->reinit_count, gpio_pin_get_dt(&cfg->irq_gpio),
+            cfg->power_gpio.port ? gpio_pin_get_dt(&cfg->power_gpio) : -ENODEV);
+
+    k_timer_stop(&data->motion_timer);
+    ret = paw32xx_interrupt_disable(dev);
+    if (ret < 0) {
+        LOG_WRN("PAW3222 delayed reinit IRQ disable failed: %d", ret);
+    }
+
+#if DT_INST_NODE_HAS_PROP(0, power_gpios)
+    ret = paw32xx_power_cycle(dev);
+    if (ret < 0) {
+        LOG_ERR("PAW3222 delayed reinit power cycle failed: %d", ret);
+        return;
+    }
+#endif
+
+    ret = paw32xx_configure(dev);
+    if (ret < 0) {
+        LOG_ERR("PAW3222 delayed reinit configure failed: %d", ret);
+        return;
+    }
+
+    ret = paw32xx_interrupt_enable(dev);
+    if (ret < 0) {
+        LOG_ERR("PAW3222 delayed reinit IRQ enable failed: %d", ret);
+        return;
+    }
+
+    ret = paw32xx_read_reg(dev, PAW32XX_PRODUCT_ID1, &product_id);
+    if (ret < 0) {
+        LOG_WRN("PAW3222 delayed reinit product read failed: %d", ret);
+    }
+    ret = paw32xx_read_reg(dev, PAW32XX_MOTION, &motion);
+    if (ret < 0) {
+        LOG_WRN("PAW3222 delayed reinit motion read failed: %d", ret);
+    }
+
+    LOG_INF("PAW3222 delayed reinit complete: pid=0x%02x motion=0x%02x irq_pin=%d power_pin=%d",
+            product_id, motion, gpio_pin_get_dt(&cfg->irq_gpio),
+            cfg->power_gpio.port ? gpio_pin_get_dt(&cfg->power_gpio) : -ENODEV);
+}
+#endif
+
 static int paw32xx_init(const struct device *dev) {
     const struct paw32xx_config *cfg = dev->config;
     struct paw32xx_data *data = dev->data;
@@ -764,6 +822,9 @@ static int paw32xx_init(const struct device *dev) {
     k_work_init_delayable(&data->diag_work, paw32xx_diag_work_handler);
 #if IS_ENABLED(CONFIG_PAW3222_DIAG_FORCE_POLLING)
     k_work_init_delayable(&data->poll_work, paw32xx_poll_work_handler);
+#endif
+#if IS_ENABLED(CONFIG_PAW3222_DIAG_DELAYED_REINIT)
+    k_work_init_delayable(&data->reinit_work, paw32xx_reinit_work_handler);
 #endif
     // Initialize the timer for delayed motion checks
     k_timer_init(&data->motion_timer, paw32xx_motion_timer_handler, NULL);
@@ -815,6 +876,11 @@ static int paw32xx_init(const struct device *dev) {
     LOG_INF("PAW3222 force polling enabled: interval=%d ms",
             CONFIG_PAW3222_DIAG_POLL_INTERVAL_MS);
     k_work_schedule(&data->poll_work, K_MSEC(CONFIG_PAW3222_DIAG_POLL_INTERVAL_MS));
+#endif
+#if IS_ENABLED(CONFIG_PAW3222_DIAG_DELAYED_REINIT)
+    LOG_INF("PAW3222 delayed reinit enabled: delay=%d ms",
+            CONFIG_PAW3222_DIAG_REINIT_DELAY_MS);
+    k_work_schedule(&data->reinit_work, K_MSEC(CONFIG_PAW3222_DIAG_REINIT_DELAY_MS));
 #endif
     k_work_schedule(&data->diag_work, K_MSEC(DIAG_STATUS_DELAY_MS));
 

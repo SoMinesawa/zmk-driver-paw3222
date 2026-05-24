@@ -18,4 +18,16 @@ config PAW3222_DIAG_POLL_INTERVAL_MS
     default 15
     depends on PAW3222_DIAG_FORCE_POLLING
 
+config PAW3222_DIAG_DELAYED_REINIT
+    bool "Reinitialize PAW3222 after boot for diagnostics"
+    help
+      Power-cycle and reconfigure the PAW3222 once after boot. This is intended
+      to diagnose startup sequencing issues where the sensor only begins
+      tracking after a later power transition.
+
+config PAW3222_DIAG_REINIT_DELAY_MS
+    int "PAW3222 diagnostic delayed reinit delay in milliseconds"
+    default 5000
+    depends on PAW3222_DIAG_DELAYED_REINIT
+
 endif
