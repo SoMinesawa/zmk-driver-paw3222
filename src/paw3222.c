@@ -68,7 +68,7 @@ LOG_MODULE_REGISTER(paw32xx, CONFIG_ZMK_LOG_LEVEL);
 #define PAW32XX_DATA_SIZE_BITS 8
 
 #define RESET_DELAY_MS 2
-#define POWER_OFF_DELAY_MS 100
+#define POWER_OFF_DELAY_MS 500
 #define POWER_ON_DELAY_MS 1000
 #define DIAG_INITIAL_EVENTS 32
 #define DIAG_PERIODIC_EVENTS 128
@@ -110,6 +110,7 @@ struct paw32xx_data {
     uint32_t spim_sclk_psel;
     bool spim_mosi_psel_saved;
     bool spim_miso_psel_saved;
+    bool spim_sclk_psel_saved;
 #endif
 };
 
@@ -184,6 +185,7 @@ static void paw32xx_sdio_init(struct paw32xx_data *data) {
 
     data->spim_mosi_psel_saved = ((data->spim_mosi_psel & PAW32XX_NRF_PSEL_CONNECT_BIT) == 0U);
     data->spim_miso_psel_saved = ((data->spim_miso_psel & PAW32XX_NRF_PSEL_CONNECT_BIT) == 0U);
+    data->spim_sclk_psel_saved = ((data->spim_sclk_psel & PAW32XX_NRF_PSEL_CONNECT_BIT) == 0U);
 
     if (data->spim_mosi_psel_saved) {
         nrf_gpio_cfg_default(paw32xx_nrf52_psel_to_pin(data->spim_mosi_psel));
@@ -191,6 +193,9 @@ static void paw32xx_sdio_init(struct paw32xx_data *data) {
     if (data->spim_miso_psel_saved) {
         nrf_gpio_cfg_default(paw32xx_nrf52_psel_to_pin(data->spim_miso_psel));
         nrf_gpio_cfg_input(paw32xx_nrf52_psel_to_pin(data->spim_miso_psel), NRF_GPIO_PIN_PULLUP);
+    }
+    if (data->spim_sclk_psel_saved) {
+        nrf_gpio_cfg_default(paw32xx_nrf52_psel_to_pin(data->spim_sclk_psel));
     }
 #else
     ARG_UNUSED(data);
@@ -211,6 +216,10 @@ static void paw32xx_sdio_disconnect(struct paw32xx_data *data) {
         data->spim_miso_psel = data->spim->PSEL.MISO;
         data->spim_miso_psel_saved = ((data->spim_miso_psel & PAW32XX_NRF_PSEL_CONNECT_BIT) == 0U);
     }
+    if (!data->spim_sclk_psel_saved) {
+        data->spim_sclk_psel = data->spim->PSEL.SCK;
+        data->spim_sclk_psel_saved = ((data->spim_sclk_psel & PAW32XX_NRF_PSEL_CONNECT_BIT) == 0U);
+    }
 
     if (data->spim_mosi_psel_saved) {
         nrf_gpio_cfg_default(paw32xx_nrf52_psel_to_pin(data->spim_mosi_psel));
@@ -220,6 +229,36 @@ static void paw32xx_sdio_disconnect(struct paw32xx_data *data) {
     if (data->spim_miso_psel_saved) {
         nrf_gpio_cfg_input(paw32xx_nrf52_psel_to_pin(data->spim_miso_psel), NRF_GPIO_PIN_PULLUP);
         data->spim->PSEL.MISO = data->spim_miso_psel | PAW32XX_NRF_PSEL_CONNECT_BIT;
+    }
+
+    if (data->spim_sclk_psel_saved) {
+        nrf_gpio_cfg_default(paw32xx_nrf52_psel_to_pin(data->spim_sclk_psel));
+        data->spim->PSEL.SCK = data->spim_sclk_psel | PAW32XX_NRF_PSEL_CONNECT_BIT;
+    }
+#else
+    ARG_UNUSED(data);
+#endif
+}
+
+static void paw32xx_bus_pins_pulldown(struct paw32xx_data *data) {
+#if defined(CONFIG_SOC_SERIES_NRF52X)
+    if (data->spim == NULL) {
+        return;
+    }
+
+    if (data->spim_mosi_psel_saved) {
+        nrf_gpio_cfg_input(paw32xx_nrf52_psel_to_pin(data->spim_mosi_psel), NRF_GPIO_PIN_PULLDOWN);
+        data->spim->PSEL.MOSI = data->spim_mosi_psel | PAW32XX_NRF_PSEL_CONNECT_BIT;
+    }
+
+    if (data->spim_miso_psel_saved) {
+        nrf_gpio_cfg_input(paw32xx_nrf52_psel_to_pin(data->spim_miso_psel), NRF_GPIO_PIN_PULLDOWN);
+        data->spim->PSEL.MISO = data->spim_miso_psel | PAW32XX_NRF_PSEL_CONNECT_BIT;
+    }
+
+    if (data->spim_sclk_psel_saved) {
+        nrf_gpio_cfg_input(paw32xx_nrf52_psel_to_pin(data->spim_sclk_psel), NRF_GPIO_PIN_PULLDOWN);
+        data->spim->PSEL.SCK = data->spim_sclk_psel | PAW32XX_NRF_PSEL_CONNECT_BIT;
     }
 #else
     ARG_UNUSED(data);
@@ -240,6 +279,11 @@ static void paw32xx_sdio_connect(struct paw32xx_data *data) {
     if (data->spim_miso_psel_saved) {
         nrf_gpio_cfg_input(paw32xx_nrf52_psel_to_pin(data->spim_miso_psel), NRF_GPIO_PIN_NOPULL);
         data->spim->PSEL.MISO = data->spim_miso_psel & ~PAW32XX_NRF_PSEL_CONNECT_BIT;
+    }
+
+    if (data->spim_sclk_psel_saved) {
+        nrf_gpio_cfg_output(paw32xx_nrf52_psel_to_pin(data->spim_sclk_psel));
+        data->spim->PSEL.SCK = data->spim_sclk_psel & ~PAW32XX_NRF_PSEL_CONNECT_BIT;
     }
 #else
     ARG_UNUSED(data);
@@ -286,18 +330,33 @@ static int paw32xx_force_cs(const struct device *dev, bool force_low) {
 #if DT_INST_NODE_HAS_PROP(0, power_gpios)
 static int paw32xx_power_cycle(const struct device *dev) {
     const struct paw32xx_config *cfg = dev->config;
+    struct paw32xx_data *data = dev->data;
+    const struct gpio_dt_spec *cs = &cfg->spi.config.cs.gpio;
     int ret;
 
-    LOG_INF("PAW3222 power cycle start");
+    LOG_INF("PAW3222 hard power cycle start");
 
     if (!gpio_is_ready_dt(&cfg->power_gpio)) {
         LOG_ERR("%s is not ready", cfg->power_gpio.port->name);
         return -ENODEV;
     }
 
-    ret = paw32xx_force_cs(dev, false);
+    paw32xx_nrf52_spim_deactivate(data);
+    paw32xx_sdio_disconnect(data);
+    paw32xx_bus_pins_pulldown(data);
+
+    ret = gpio_pin_configure_dt(cs, GPIO_INPUT | GPIO_PULL_DOWN);
     if (ret < 0) {
+        LOG_ERR("CS pulldown configuration failed: %d", ret);
         return ret;
+    }
+
+    if (gpio_is_ready_dt(&cfg->irq_gpio)) {
+        ret = gpio_pin_configure_dt(&cfg->irq_gpio, GPIO_INPUT | GPIO_PULL_DOWN);
+        if (ret < 0) {
+            LOG_ERR("IRQ pulldown configuration failed: %d", ret);
+            return ret;
+        }
     }
 
     ret = gpio_pin_configure_dt(&cfg->power_gpio, GPIO_OUTPUT_INACTIVE);
@@ -316,12 +375,26 @@ static int paw32xx_power_cycle(const struct device *dev) {
 
     k_sleep(K_MSEC(POWER_ON_DELAY_MS));
 
+    ret = gpio_pin_configure_dt(cs, GPIO_OUTPUT_INACTIVE);
+    if (ret < 0) {
+        LOG_ERR("CS inactive configuration failed: %d", ret);
+        return ret;
+    }
+
+    if (gpio_is_ready_dt(&cfg->irq_gpio)) {
+        ret = gpio_pin_configure_dt(&cfg->irq_gpio, GPIO_INPUT);
+        if (ret < 0) {
+            LOG_ERR("IRQ input configuration failed: %d", ret);
+            return ret;
+        }
+    }
+
     ret = paw32xx_force_cs(dev, false);
     if (ret < 0) {
         return ret;
     }
 
-    LOG_INF("PAW3222 power cycle complete");
+    LOG_INF("PAW3222 hard power cycle complete");
 
     return 0;
 }
