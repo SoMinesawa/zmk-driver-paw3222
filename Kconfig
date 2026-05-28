@@ -80,4 +80,32 @@ config PAW3222_DIAG_RESET_DELAY_MS
     default 50 if PAW3222_DIAG_REFERENCE_INIT_SEQUENCE
     default 2
 
+config PAW3222_DIAG_POWER_OFF_DELAY_MS
+    int "PAW3222 diagnostic power-off delay in milliseconds"
+    default 500
+    help
+      Delay while the optional power-gpios line is held inactive during a
+      PAW3222 power cycle.
+
+config PAW3222_DIAG_POWER_ON_DELAY_MS
+    int "PAW3222 diagnostic power-on delay in milliseconds"
+    default 1000
+    help
+      Delay after the optional power-gpios line is driven active during a
+      PAW3222 power cycle.
+
+config PAW3222_DIAG_SKIP_INIT_POWER_CYCLE
+    bool "Skip the initial PAW3222 power cycle for diagnostics"
+    help
+      During device initialization, drive the optional power-gpios line active
+      without first turning the sensor off. This is intended to test whether the
+      boot-time power-cycle sequence is putting the sensor into a bad state.
+
+config PAW3222_DIAG_INIT_POWER_ON_WAIT_MS
+    int "PAW3222 diagnostic wait after initial power-on in milliseconds"
+    default 0
+    help
+      Additional delay after the initial power-gpios active drive and before
+      the PAW3222 is configured.
+
 endif

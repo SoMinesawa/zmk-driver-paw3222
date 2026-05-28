@@ -75,8 +75,6 @@ LOG_MODULE_REGISTER(paw32xx, CONFIG_ZMK_LOG_LEVEL);
 
 #define PAW32XX_DATA_SIZE_BITS 8
 
-#define POWER_OFF_DELAY_MS 500
-#define POWER_ON_DELAY_MS 1000
 #define DIAG_INITIAL_EVENTS 32
 #define DIAG_PERIODIC_EVENTS 128
 #define DIAG_STATUS_DELAY_MS 5000
@@ -335,14 +333,65 @@ static int paw32xx_force_cs(const struct device *dev, bool force_low) {
     return 0;
 }
 
+static int paw32xx_gpio_raw_get(const struct gpio_dt_spec *gpio) {
+    if (gpio == NULL || gpio->port == NULL || !gpio_is_ready_dt(gpio)) {
+        return -ENODEV;
+    }
+
+    return gpio_pin_get_raw(gpio->port, gpio->pin);
+}
+
 #if DT_INST_NODE_HAS_PROP(0, power_gpios)
+static int paw32xx_power_on_without_cycle(const struct device *dev) {
+    const struct paw32xx_config *cfg = dev->config;
+    const struct gpio_dt_spec *cs = &cfg->spi.config.cs.gpio;
+    int ret;
+
+    LOG_INF("PAW3222 initial power on without cycle: wait=%d ms",
+            CONFIG_PAW3222_DIAG_INIT_POWER_ON_WAIT_MS);
+
+    if (!gpio_is_ready_dt(&cfg->power_gpio)) {
+        LOG_ERR("%s is not ready", cfg->power_gpio.port->name);
+        return -ENODEV;
+    }
+
+    ret = gpio_pin_configure_dt(&cfg->power_gpio, GPIO_OUTPUT_ACTIVE);
+    if (ret < 0) {
+        LOG_ERR("Power pin active configuration failed: %d", ret);
+        return ret;
+    }
+
+    ret = gpio_pin_configure_dt(cs, GPIO_OUTPUT_INACTIVE);
+    if (ret < 0) {
+        LOG_ERR("CS inactive configuration failed: %d", ret);
+        return ret;
+    }
+
+    ret = paw32xx_force_cs(dev, false);
+    if (ret < 0) {
+        return ret;
+    }
+
+    if (CONFIG_PAW3222_DIAG_INIT_POWER_ON_WAIT_MS > 0) {
+        k_sleep(K_MSEC(CONFIG_PAW3222_DIAG_INIT_POWER_ON_WAIT_MS));
+    }
+
+    LOG_INF("PAW3222 initial power on without cycle complete: power_logic=%d power_raw=%d "
+            "cs_logic=%d cs_raw=%d",
+            gpio_pin_get_dt(&cfg->power_gpio), paw32xx_gpio_raw_get(&cfg->power_gpio),
+            gpio_pin_get_dt(cs), paw32xx_gpio_raw_get(cs));
+
+    return 0;
+}
+
 static int paw32xx_power_cycle(const struct device *dev) {
     const struct paw32xx_config *cfg = dev->config;
     struct paw32xx_data *data = dev->data;
     const struct gpio_dt_spec *cs = &cfg->spi.config.cs.gpio;
     int ret;
 
-    LOG_INF("PAW3222 hard power cycle start");
+    LOG_INF("PAW3222 hard power cycle start: off_delay=%d ms on_delay=%d ms",
+            CONFIG_PAW3222_DIAG_POWER_OFF_DELAY_MS, CONFIG_PAW3222_DIAG_POWER_ON_DELAY_MS);
 
     if (!gpio_is_ready_dt(&cfg->power_gpio)) {
         LOG_ERR("%s is not ready", cfg->power_gpio.port->name);
@@ -373,7 +422,7 @@ static int paw32xx_power_cycle(const struct device *dev) {
         return ret;
     }
 
-    k_sleep(K_MSEC(POWER_OFF_DELAY_MS));
+    k_sleep(K_MSEC(CONFIG_PAW3222_DIAG_POWER_OFF_DELAY_MS));
 
     ret = gpio_pin_set_dt(&cfg->power_gpio, 1);
     if (ret < 0) {
@@ -381,7 +430,7 @@ static int paw32xx_power_cycle(const struct device *dev) {
         return ret;
     }
 
-    k_sleep(K_MSEC(POWER_ON_DELAY_MS));
+    k_sleep(K_MSEC(CONFIG_PAW3222_DIAG_POWER_ON_DELAY_MS));
 
     ret = gpio_pin_configure_dt(cs, GPIO_OUTPUT_INACTIVE);
     if (ret < 0) {
@@ -402,7 +451,12 @@ static int paw32xx_power_cycle(const struct device *dev) {
         return ret;
     }
 
-    LOG_INF("PAW3222 hard power cycle complete");
+    LOG_INF("PAW3222 hard power cycle complete: power_logic=%d power_raw=%d cs_logic=%d "
+            "cs_raw=%d irq_logic=%d irq_raw=%d",
+            gpio_pin_get_dt(&cfg->power_gpio), paw32xx_gpio_raw_get(&cfg->power_gpio),
+            gpio_pin_get_dt(cs), paw32xx_gpio_raw_get(cs),
+            gpio_is_ready_dt(&cfg->irq_gpio) ? gpio_pin_get_dt(&cfg->irq_gpio) : -ENODEV,
+            paw32xx_gpio_raw_get(&cfg->irq_gpio));
 
     return 0;
 }
@@ -665,16 +719,17 @@ static void paw32xx_log_motion_packet(const struct device *dev, const char *reas
     struct paw32xx_data *data = dev->data;
     const struct paw32xx_config *cfg = dev->config;
     int irq_pin = gpio_is_ready_dt(&cfg->irq_gpio) ? gpio_pin_get_dt(&cfg->irq_gpio) : -ENODEV;
+    int irq_raw = paw32xx_gpio_raw_get(&cfg->irq_gpio);
 
     data->raw_log_count++;
 
     LOG_INF("PAW3222 raw packet: n=%u reason=%s m1=0x%02x xl=0x%02x yl=0x%02x hi=0x%02x "
-            "m2=0x%02x valid=%d dxovf=%d dyovf=%d reserved=0x%02x irq_pin=%d",
+            "m2=0x%02x valid=%d dxovf=%d dyovf=%d reserved=0x%02x irq_pin=%d irq_raw=%d",
             (unsigned int)data->raw_log_count, reason, pkt->motion, pkt->x_raw, pkt->y_raw,
             pkt->xy_hi, pkt->motion_after, (pkt->motion & MOTION_STATUS_MOTION) != 0,
             (pkt->motion & MOTION_STATUS_DX_OVF) != 0,
             (pkt->motion & MOTION_STATUS_DY_OVF) != 0,
-            pkt->motion & MOTION_STATUS_RESERVED_MASK, irq_pin);
+            pkt->motion & MOTION_STATUS_RESERVED_MASK, irq_pin, irq_raw);
     LOG_INF("PAW3222 raw decode: n=%u reason=%s dx8=%d dy8=%d dx12=%d dy12=%d iqc=0x%02x "
             "shutter=0x%02x frame_avg=0x%02x",
             (unsigned int)data->raw_log_count, reason, pkt->x8, pkt->y8, pkt->x12, pkt->y12,
@@ -856,14 +911,18 @@ static void paw32xx_diag_work_handler(struct k_work *work) {
     int shutter_ret;
     int frame_avg_ret;
     int irq_pin = -ENODEV;
+    int irq_raw = -ENODEV;
     int power_pin = -ENODEV;
+    int power_raw = -ENODEV;
 
     if (gpio_is_ready_dt(&cfg->irq_gpio)) {
         irq_pin = gpio_pin_get_dt(&cfg->irq_gpio);
+        irq_raw = paw32xx_gpio_raw_get(&cfg->irq_gpio);
     }
 
     if (cfg->power_gpio.port != NULL && gpio_is_ready_dt(&cfg->power_gpio)) {
         power_pin = gpio_pin_get_dt(&cfg->power_gpio);
+        power_raw = paw32xx_gpio_raw_get(&cfg->power_gpio);
     }
 
     product_ret = paw32xx_read_reg(dev, PAW32XX_PRODUCT_ID1, &product_id);
@@ -878,10 +937,12 @@ static void paw32xx_diag_work_handler(struct k_work *work) {
 
     data->diag_report_count++;
     LOG_INF("PAW3222 diag status: report=%u pid=%d/0x%02x pid2=%d/0x%02x motion=%d/0x%02x "
-            "op=%d/0x%02x cfg=%d/0x%02x mouse=%d/0x%02x irq_pin=%d power_pin=%d",
+            "op=%d/0x%02x cfg=%d/0x%02x mouse=%d/0x%02x irq_pin=%d irq_raw=%d "
+            "power_pin=%d power_raw=%d",
             (unsigned int)data->diag_report_count, product_ret, product_id, product2_ret,
             product_id2, motion_ret, motion, operation_ret, operation_mode, configuration_ret,
-            configuration, mouse_option_ret, mouse_option, irq_pin, power_pin);
+            configuration, mouse_option_ret, mouse_option, irq_pin, irq_raw, power_pin,
+            power_raw);
     LOG_INF("PAW3222 diag counters: report=%u irq=%u work=%u sample=%u no_motion=%u poll=%u "
             "raw=%u iqc=%d/0x%02x shutter=%d/0x%02x frame=%d/0x%02x",
             (unsigned int)data->diag_report_count, (unsigned int)data->motion_irq_count,
@@ -1244,7 +1305,11 @@ static int paw32xx_init(const struct device *dev) {
 
 #if DT_INST_NODE_HAS_PROP(0, power_gpios)
     // Initialize power GPIO if defined
+#if IS_ENABLED(CONFIG_PAW3222_DIAG_SKIP_INIT_POWER_CYCLE)
+    ret = paw32xx_power_on_without_cycle(dev);
+#else
     ret = paw32xx_power_cycle(dev);
+#endif
     if (ret != 0) {
         return ret;
     }
