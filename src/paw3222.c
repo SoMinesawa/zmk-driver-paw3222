@@ -49,12 +49,19 @@ LOG_MODULE_REGISTER(paw32xx, CONFIG_ZMK_LOG_LEVEL);
 #define PAW32XX_CPI_X 0x0d
 #define PAW32XX_CPI_Y 0x0e
 #define PAW32XX_DELTA_XY_HI 0x12
+#define PAW32XX_IQC 0x13
+#define PAW32XX_SHUTTER 0x14
+#define PAW32XX_FRAME_AVG 0x17
 #define PAW32XX_MOUSE_OPTION 0x19
 
 #define PRODUCT_ID_PAW32XX 0x30
+#define PRODUCT_ID2_PAW3222 0x02
 #define SPI_WRITE BIT(7)
 
 #define MOTION_STATUS_MOTION BIT(7)
+#define MOTION_STATUS_DY_OVF BIT(4)
+#define MOTION_STATUS_DX_OVF BIT(3)
+#define MOTION_STATUS_RESERVED_MASK (BIT(6) | BIT(5) | BIT(2) | BIT(1) | BIT(0))
 #define OPERATION_MODE_SLP_ENH BIT(4)
 #define OPERATION_MODE_SLP2_ENH BIT(3)
 #define OPERATION_MODE_SLP_MASK (OPERATION_MODE_SLP_ENH | OPERATION_MODE_SLP2_ENH)
@@ -62,12 +69,12 @@ LOG_MODULE_REGISTER(paw32xx, CONFIG_ZMK_LOG_LEVEL);
 #define CONFIGURATION_RESET BIT(7)
 #define WRITE_PROTECT_ENABLE 0x00
 #define WRITE_PROTECT_DISABLE 0x5a
+#define MOUSE_OPTION_12BIT_MODE BIT(2)
 #define MOUSE_OPTION_MOVX_INV_BIT 3
 #define MOUSE_OPTION_MOVY_INV_BIT 4
 
 #define PAW32XX_DATA_SIZE_BITS 8
 
-#define RESET_DELAY_MS 2
 #define POWER_OFF_DELAY_MS 500
 #define POWER_ON_DELAY_MS 1000
 #define DIAG_INITIAL_EVENTS 32
@@ -103,6 +110,7 @@ struct paw32xx_data {
     uint32_t diag_report_count;
     uint32_t poll_count;
     uint32_t reinit_count;
+    uint32_t raw_log_count;
 #if defined(CONFIG_SOC_SERIES_NRF52X)
     NRF_SPIM_Type *spim;
     uint32_t spim_mosi_psel;
@@ -315,7 +323,7 @@ static int paw32xx_force_cs(const struct device *dev, bool force_low) {
 
     if (cs == NULL || cs->port == NULL || !device_is_ready(cs->port)) {
         LOG_ERR("CS GPIO not defined or not ready");
-        return ENODEV;
+        return -ENODEV;
     }
 
     ret = gpio_pin_set_dt(cs, force_low ? 1 : 0);
@@ -409,10 +417,87 @@ static inline int32_t _sign_extend(uint32_t value, uint8_t index) {
     return (int32_t)(value << shift) >> shift;
 }
 
+#if IS_ENABLED(CONFIG_PAW3222_DIAG_12BIT_MODE) || IS_ENABLED(CONFIG_PAW3222_DIAG_RAW_BURST_LOG)
+static int16_t paw32xx_decode_12(uint8_t lo, uint8_t hi_nibble) {
+    return (int16_t)_sign_extend((uint16_t)lo | ((uint16_t)(hi_nibble & 0x0f) << 8), 11);
+}
+#endif
+
+#if IS_ENABLED(CONFIG_PAW3222_DIAG_RAW_BURST_LOG)
+struct paw32xx_motion_packet {
+    uint8_t motion;
+    uint8_t x_raw;
+    uint8_t y_raw;
+    uint8_t xy_hi;
+    uint8_t motion_after;
+    uint8_t iqc;
+    uint8_t shutter;
+    uint8_t frame_avg;
+    int16_t x8;
+    int16_t y8;
+    int16_t x12;
+    int16_t y12;
+};
+#endif
+
 static int paw32xx_read_reg(const struct device *dev, uint8_t addr, uint8_t *value) {
     const struct paw32xx_config *cfg = dev->config;
     int ret;
 
+    addr &= ~SPI_WRITE;
+
+#if IS_ENABLED(CONFIG_PAW3222_DIAG_SPLIT_READ)
+    uint8_t data = 0;
+    struct spi_config spi_config = cfg->spi.config;
+    const struct spi_buf tx_buf = {
+        .buf = &addr,
+        .len = sizeof(addr),
+    };
+    const struct spi_buf_set tx = {
+        .buffers = &tx_buf,
+        .count = 1,
+    };
+    const struct spi_buf rx_buf = {
+        .buf = &data,
+        .len = sizeof(data),
+    };
+    const struct spi_buf_set rx = {
+        .buffers = &rx_buf,
+        .count = 1,
+    };
+
+    spi_config.cs = (struct spi_cs_control){0};
+
+    paw32xx_spi_transaction_begin(dev);
+    ret = paw32xx_force_cs(dev, true);
+    if (ret < 0) {
+        goto split_read_end;
+    }
+
+    ret = spi_write(cfg->spi.bus, &spi_config, &tx);
+    if (ret < 0) {
+        goto split_read_release_cs;
+    }
+
+    k_busy_wait(CONFIG_PAW3222_DIAG_READ_DELAY_US);
+
+    ret = spi_read(cfg->spi.bus, &spi_config, &rx);
+    if (ret == 0) {
+        *value = data;
+    }
+
+split_read_release_cs:
+    {
+        int cs_ret = paw32xx_force_cs(dev, false);
+        if (ret == 0 && cs_ret < 0) {
+            ret = cs_ret;
+        }
+    }
+
+split_read_end:
+    paw32xx_spi_transaction_end(dev);
+    return ret;
+#else
     const struct spi_buf tx_buf = {
         .buf = &addr,
         .len = sizeof(addr),
@@ -442,6 +527,7 @@ static int paw32xx_read_reg(const struct device *dev, uint8_t addr, uint8_t *val
     paw32xx_spi_transaction_end(dev);
 
     return ret;
+#endif
 }
 
 static int paw32xx_write_reg(const struct device *dev, uint8_t addr, uint8_t value) {
@@ -484,10 +570,14 @@ static int paw32xx_update_reg(const struct device *dev, uint8_t addr, uint8_t ma
     return 0;
 }
 
+#if !IS_ENABLED(CONFIG_PAW3222_DIAG_RAW_BURST_LOG)
 static int paw32xx_read_xy(const struct device *dev, int16_t *x, int16_t *y) {
     uint8_t x_raw;
     uint8_t y_raw;
     int ret;
+#if IS_ENABLED(CONFIG_PAW3222_DIAG_12BIT_MODE)
+    uint8_t xy_hi;
+#endif
 
     ret = paw32xx_read_reg(dev, PAW32XX_DELTA_X, &x_raw);
     if (ret < 0) {
@@ -499,14 +589,98 @@ static int paw32xx_read_xy(const struct device *dev, int16_t *x, int16_t *y) {
         return ret;
     }
 
-    *x = x_raw;
-    *y = y_raw;
+#if IS_ENABLED(CONFIG_PAW3222_DIAG_12BIT_MODE)
+    ret = paw32xx_read_reg(dev, PAW32XX_DELTA_XY_HI, &xy_hi);
+    if (ret < 0) {
+        return ret;
+    }
 
-    *x = _sign_extend(*x, PAW32XX_DATA_SIZE_BITS - 1);
-    *y = _sign_extend(*y, PAW32XX_DATA_SIZE_BITS - 1);
+    *x = paw32xx_decode_12(x_raw, xy_hi >> 4);
+    *y = paw32xx_decode_12(y_raw, xy_hi);
+#else
+    *x = (int16_t)_sign_extend(x_raw, PAW32XX_DATA_SIZE_BITS - 1);
+    *y = (int16_t)_sign_extend(y_raw, PAW32XX_DATA_SIZE_BITS - 1);
+#endif
 
     return 0;
 }
+#endif
+
+#if IS_ENABLED(CONFIG_PAW3222_DIAG_RAW_BURST_LOG)
+static int paw32xx_read_motion_packet(const struct device *dev, struct paw32xx_motion_packet *pkt) {
+    int ret;
+
+    *pkt = (struct paw32xx_motion_packet){0};
+
+    ret = paw32xx_read_reg(dev, PAW32XX_MOTION, &pkt->motion);
+    if (ret < 0) {
+        return ret;
+    }
+
+    ret = paw32xx_read_reg(dev, PAW32XX_DELTA_X, &pkt->x_raw);
+    if (ret < 0) {
+        return ret;
+    }
+
+    ret = paw32xx_read_reg(dev, PAW32XX_DELTA_Y, &pkt->y_raw);
+    if (ret < 0) {
+        return ret;
+    }
+
+    ret = paw32xx_read_reg(dev, PAW32XX_DELTA_XY_HI, &pkt->xy_hi);
+    if (ret < 0) {
+        return ret;
+    }
+
+    pkt->x8 = (int16_t)_sign_extend(pkt->x_raw, 7);
+    pkt->y8 = (int16_t)_sign_extend(pkt->y_raw, 7);
+    pkt->x12 = paw32xx_decode_12(pkt->x_raw, pkt->xy_hi >> 4);
+    pkt->y12 = paw32xx_decode_12(pkt->y_raw, pkt->xy_hi);
+
+    ret = paw32xx_read_reg(dev, PAW32XX_MOTION, &pkt->motion_after);
+    if (ret < 0) {
+        return ret;
+    }
+
+    ret = paw32xx_read_reg(dev, PAW32XX_IQC, &pkt->iqc);
+    if (ret < 0) {
+        return ret;
+    }
+
+    ret = paw32xx_read_reg(dev, PAW32XX_SHUTTER, &pkt->shutter);
+    if (ret < 0) {
+        return ret;
+    }
+
+    ret = paw32xx_read_reg(dev, PAW32XX_FRAME_AVG, &pkt->frame_avg);
+    if (ret < 0) {
+        return ret;
+    }
+
+    return 0;
+}
+
+static void paw32xx_log_motion_packet(const struct device *dev, const char *reason,
+                                      const struct paw32xx_motion_packet *pkt) {
+    struct paw32xx_data *data = dev->data;
+    const struct paw32xx_config *cfg = dev->config;
+    int irq_pin = gpio_is_ready_dt(&cfg->irq_gpio) ? gpio_pin_get_dt(&cfg->irq_gpio) : -ENODEV;
+
+    data->raw_log_count++;
+
+    LOG_INF("PAW3222 raw packet: n=%u reason=%s m1=0x%02x xl=0x%02x yl=0x%02x hi=0x%02x "
+            "m2=0x%02x valid=%d dxovf=%d dyovf=%d reserved=0x%02x irq_pin=%d",
+            (unsigned int)data->raw_log_count, reason, pkt->motion, pkt->x_raw, pkt->y_raw,
+            pkt->xy_hi, pkt->motion_after, (pkt->motion & MOTION_STATUS_MOTION) != 0,
+            (pkt->motion & MOTION_STATUS_DX_OVF) != 0,
+            (pkt->motion & MOTION_STATUS_DY_OVF) != 0,
+            pkt->motion & MOTION_STATUS_RESERVED_MASK, irq_pin);
+    LOG_INF("PAW3222 raw decode: n=%u reason=%s dx8=%d dy8=%d dx12=%d dy12=%d iqc=0x%02x "
+            "shutter=0x%02x frame_avg=0x%02x",
+            (unsigned int)data->raw_log_count, reason, pkt->x8, pkt->y8, pkt->x12, pkt->y12,
+            pkt->iqc, pkt->shutter, pkt->frame_avg);
+}
+#endif
 
 static int paw32xx_interrupt_configure(const struct device *dev, gpio_flags_t flags) {
     const struct paw32xx_config *cfg = dev->config;
@@ -557,6 +731,9 @@ static void paw32xx_motion_work_handler(struct k_work *work) {
     uint8_t val;
     int16_t x, y;
     int ret;
+#if IS_ENABLED(CONFIG_PAW3222_DIAG_RAW_BURST_LOG)
+    struct paw32xx_motion_packet pkt;
+#endif
 
     data->motion_work_count++;
     if (paw32xx_diag_should_log(data->motion_work_count)) {
@@ -565,9 +742,14 @@ static void paw32xx_motion_work_handler(struct k_work *work) {
                 gpio_pin_get_dt(&cfg->irq_gpio));
     }
 
+#if IS_ENABLED(CONFIG_PAW3222_DIAG_RAW_BURST_LOG)
+    ret = paw32xx_read_motion_packet(dev, &pkt);
+    val = pkt.motion;
+#else
     ret = paw32xx_read_reg(dev, PAW32XX_MOTION, &val);
+#endif
     if (ret < 0) {
-        LOG_ERR("PAW3222 motion register read failed: %d; re-enabling IRQ", ret);
+        LOG_ERR("PAW3222 motion packet read failed: %d; re-enabling IRQ", ret);
         paw32xx_interrupt_enable(dev);
         return;
     }
@@ -579,6 +761,12 @@ static void paw32xx_motion_work_handler(struct k_work *work) {
                     (unsigned int)data->no_motion_count, val, gpio_pin_get_dt(&cfg->irq_gpio));
         }
 
+#if IS_ENABLED(CONFIG_PAW3222_DIAG_LOG_NO_MOTION_DELTAS)
+        if (paw32xx_diag_should_log(data->no_motion_count)) {
+            paw32xx_log_motion_packet(dev, "no-motion", &pkt);
+        }
+#endif
+
         // No motion detected, re-enable interrupts and wait for next interrupt
         paw32xx_interrupt_enable(dev);
 
@@ -587,7 +775,18 @@ static void paw32xx_motion_work_handler(struct k_work *work) {
         }
     }
 
+#if IS_ENABLED(CONFIG_PAW3222_DIAG_RAW_BURST_LOG)
+#if IS_ENABLED(CONFIG_PAW3222_DIAG_12BIT_MODE)
+    x = pkt.x12;
+    y = pkt.y12;
+#else
+    x = pkt.x8;
+    y = pkt.y8;
+#endif
+    ret = 0;
+#else
     ret = paw32xx_read_xy(dev, &x, &y);
+#endif
     if (ret < 0) {
         LOG_ERR("PAW3222 delta read failed: %d; re-enabling IRQ", ret);
         paw32xx_interrupt_enable(dev);
@@ -599,6 +798,9 @@ static void paw32xx_motion_work_handler(struct k_work *work) {
         LOG_INF("PAW3222 sample: count=%u irq=%u work=%u motion=0x%02x x=%d y=%d irq_pin=%d",
                 (unsigned int)data->motion_sample_count, (unsigned int)data->motion_irq_count,
                 (unsigned int)data->motion_work_count, val, x, y, gpio_pin_get_dt(&cfg->irq_gpio));
+#if IS_ENABLED(CONFIG_PAW3222_DIAG_RAW_BURST_LOG)
+        paw32xx_log_motion_packet(dev, "sample", &pkt);
+#endif
     }
 
     LOG_DBG("x=%4d y=%4d", x, y);
@@ -636,9 +838,23 @@ static void paw32xx_diag_work_handler(struct k_work *work) {
     const struct device *dev = data->dev;
     const struct paw32xx_config *cfg = dev->config;
     uint8_t product_id = 0;
+    uint8_t product_id2 = 0;
     uint8_t motion = 0;
+    uint8_t operation_mode = 0;
+    uint8_t configuration = 0;
+    uint8_t mouse_option = 0;
+    uint8_t iqc = 0;
+    uint8_t shutter = 0;
+    uint8_t frame_avg = 0;
     int product_ret;
+    int product2_ret;
     int motion_ret;
+    int operation_ret;
+    int configuration_ret;
+    int mouse_option_ret;
+    int iqc_ret;
+    int shutter_ret;
+    int frame_avg_ret;
     int irq_pin = -ENODEV;
     int power_pin = -ENODEV;
 
@@ -651,15 +867,28 @@ static void paw32xx_diag_work_handler(struct k_work *work) {
     }
 
     product_ret = paw32xx_read_reg(dev, PAW32XX_PRODUCT_ID1, &product_id);
+    product2_ret = paw32xx_read_reg(dev, PAW32XX_PRODUCT_ID2, &product_id2);
     motion_ret = paw32xx_read_reg(dev, PAW32XX_MOTION, &motion);
+    operation_ret = paw32xx_read_reg(dev, PAW32XX_OPERATION_MODE, &operation_mode);
+    configuration_ret = paw32xx_read_reg(dev, PAW32XX_CONFIGURATION, &configuration);
+    mouse_option_ret = paw32xx_read_reg(dev, PAW32XX_MOUSE_OPTION, &mouse_option);
+    iqc_ret = paw32xx_read_reg(dev, PAW32XX_IQC, &iqc);
+    shutter_ret = paw32xx_read_reg(dev, PAW32XX_SHUTTER, &shutter);
+    frame_avg_ret = paw32xx_read_reg(dev, PAW32XX_FRAME_AVG, &frame_avg);
 
     data->diag_report_count++;
-    LOG_INF("PAW3222 diag status: report=%u pid_ret=%d pid=0x%02x motion_ret=%d motion=0x%02x "
-            "irq_pin=%d power_pin=%d irq=%u work=%u sample=%u no_motion=%u poll=%u",
-            (unsigned int)data->diag_report_count, product_ret, product_id, motion_ret, motion,
-            irq_pin, power_pin, (unsigned int)data->motion_irq_count,
+    LOG_INF("PAW3222 diag status: report=%u pid=%d/0x%02x pid2=%d/0x%02x motion=%d/0x%02x "
+            "op=%d/0x%02x cfg=%d/0x%02x mouse=%d/0x%02x irq_pin=%d power_pin=%d",
+            (unsigned int)data->diag_report_count, product_ret, product_id, product2_ret,
+            product_id2, motion_ret, motion, operation_ret, operation_mode, configuration_ret,
+            configuration, mouse_option_ret, mouse_option, irq_pin, power_pin);
+    LOG_INF("PAW3222 diag counters: report=%u irq=%u work=%u sample=%u no_motion=%u poll=%u "
+            "raw=%u iqc=%d/0x%02x shutter=%d/0x%02x frame=%d/0x%02x",
+            (unsigned int)data->diag_report_count, (unsigned int)data->motion_irq_count,
             (unsigned int)data->motion_work_count, (unsigned int)data->motion_sample_count,
-            (unsigned int)data->no_motion_count, (unsigned int)data->poll_count);
+            (unsigned int)data->no_motion_count, (unsigned int)data->poll_count,
+            (unsigned int)data->raw_log_count, iqc_ret, iqc, shutter_ret, shutter, frame_avg_ret,
+            frame_avg);
 
     if (data->diag_report_count < DIAG_STATUS_MAX_REPORTS) {
         k_work_schedule(&data->diag_work, K_MSEC(DIAG_STATUS_INTERVAL_MS));
@@ -722,9 +951,97 @@ int paw32xx_force_awake(const struct device *dev, bool enable) {
     return 0;
 }
 
+#if IS_ENABLED(CONFIG_PAW3222_DIAG_REFERENCE_INIT_SEQUENCE)
+struct paw32xx_reg_value {
+    uint8_t addr;
+    uint8_t value;
+};
+
+static int paw32xx_apply_reference_init_sequence(const struct device *dev) {
+    static const struct paw32xx_reg_value init_sequence[] = {
+        {PAW32XX_WRITE_PROTECT, WRITE_PROTECT_DISABLE},
+        {PAW32XX_CPI_X, 0x23},
+        {PAW32XX_CPI_Y, 0x24},
+        {PAW32XX_MOUSE_OPTION, 0x1c},
+        {PAW32XX_OPERATION_MODE, 0xa1},
+        {0x2b, 0x6d},
+        {0x30, 0x2e},
+        {0x5c, 0xdf},
+        {0x7f, 0x01},
+        {PAW32XX_CONFIGURATION, 0x14},
+        {0x31, 0x25},
+        {0x34, 0xc4},
+        {0x36, 0xcc},
+        {0x37, 0x42},
+        {0x38, 0x01},
+        {0x3a, 0x76},
+        {0x3b, 0x34},
+        {0x42, 0x39},
+        {0x43, 0xf2},
+        {0x44, 0x39},
+        {0x45, 0xf0},
+        {0x46, 0x12},
+        {0x47, 0x39},
+        {0x48, 0xe3},
+        {0x49, 0x48},
+        {0x4a, 0xd3},
+        {0x4b, 0x98},
+        {0x64, 0x46},
+        {0x71, 0x28},
+        {0x72, 0x28},
+        {0x7f, 0x00},
+        {PAW32XX_WRITE_PROTECT, WRITE_PROTECT_ENABLE},
+    };
+
+    LOG_INF("PAW3222 reference init sequence start");
+
+    for (size_t i = 0; i < ARRAY_SIZE(init_sequence); i++) {
+        int ret = paw32xx_write_reg(dev, init_sequence[i].addr, init_sequence[i].value);
+
+        if (ret < 0) {
+            LOG_ERR("PAW3222 reference init write failed: index=%u reg=0x%02x val=0x%02x ret=%d",
+                    (unsigned int)i, init_sequence[i].addr, init_sequence[i].value, ret);
+            return ret;
+        }
+    }
+
+    LOG_INF("PAW3222 reference init sequence complete");
+
+    return 0;
+}
+#endif
+
+#if IS_ENABLED(CONFIG_PAW3222_DIAG_12BIT_MODE)
+static int paw32xx_set_12bit_mode(const struct device *dev, bool enable) {
+    uint8_t val = enable ? MOUSE_OPTION_12BIT_MODE : 0;
+    int ret;
+
+    ret = paw32xx_write_reg(dev, PAW32XX_WRITE_PROTECT, WRITE_PROTECT_DISABLE);
+    if (ret < 0) {
+        return ret;
+    }
+
+    ret = paw32xx_write_reg(dev, PAW32XX_MOUSE_OPTION, val);
+    if (ret < 0) {
+        return ret;
+    }
+
+    ret = paw32xx_write_reg(dev, PAW32XX_WRITE_PROTECT, WRITE_PROTECT_ENABLE);
+    if (ret < 0) {
+        return ret;
+    }
+
+    LOG_INF("PAW3222 12-bit mode=%d mouse_option=0x%02x", enable, val);
+
+    return 0;
+}
+#endif
+
 static int paw32xx_configure(const struct device *dev) {
     const struct paw32xx_config *cfg = dev->config;
     uint8_t val = 0;
+    uint8_t product_id2 = 0;
+    bool force_awake = cfg->force_awake || IS_ENABLED(CONFIG_PAW3222_DIAG_FORCE_AWAKE);
     int ret;
     int retry_count = 10;
 
@@ -767,6 +1084,13 @@ static int paw32xx_configure(const struct device *dev) {
         }
         else {
             LOG_INF("PAW3222 product id ok: 0x%02x", val);
+            ret = paw32xx_read_reg(dev, PAW32XX_PRODUCT_ID2, &product_id2);
+            if (ret < 0) {
+                LOG_WRN("PAW3222 product id2 read failed: %d", ret);
+            } else {
+                LOG_INF("PAW3222 product id2: 0x%02x expected=0x%02x", product_id2,
+                        PRODUCT_ID2_PAW3222);
+            }
             break; // Device is ready
         }
     }
@@ -777,7 +1101,15 @@ static int paw32xx_configure(const struct device *dev) {
         return ret;
     }
 
-    k_sleep(K_MSEC(RESET_DELAY_MS));
+    k_sleep(K_MSEC(CONFIG_PAW3222_DIAG_RESET_DELAY_MS));
+
+#if IS_ENABLED(CONFIG_PAW3222_DIAG_REFERENCE_INIT_SEQUENCE)
+    ret = paw32xx_apply_reference_init_sequence(dev);
+    if (ret < 0) {
+        LOG_ERR("PAW3222 reference init sequence failed: %d", ret);
+        return ret;
+    }
+#endif
 
     if (cfg->res_cpi > 0) {
         ret = paw32xx_set_resolution(dev, cfg->res_cpi);
@@ -788,11 +1120,19 @@ static int paw32xx_configure(const struct device *dev) {
         }
     }
 
-    ret = paw32xx_force_awake(dev, cfg->force_awake);
+#if IS_ENABLED(CONFIG_PAW3222_DIAG_12BIT_MODE)
+    ret = paw32xx_set_12bit_mode(dev, true);
+    if (ret < 0) {
+        LOG_ERR("PAW3222 12-bit mode configure failed: %d", ret);
+        return ret;
+    }
+#endif
+
+    ret = paw32xx_force_awake(dev, force_awake);
     if (ret < 0) {
         LOG_ERR("PAW3222 force awake configure failed: %d", ret);
     } else {
-        LOG_INF("PAW3222 force_awake=%d configured", cfg->force_awake);
+        LOG_INF("PAW3222 force_awake=%d configured", force_awake);
     }
 
     // Dummy reads to clear any residual data

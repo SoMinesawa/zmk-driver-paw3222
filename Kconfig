@@ -30,4 +30,54 @@ config PAW3222_DIAG_REINIT_DELAY_MS
     default 5000
     depends on PAW3222_DIAG_DELAYED_REINIT
 
+config PAW3222_DIAG_FORCE_AWAKE
+    bool "Force PAW3222 awake for diagnostics"
+    help
+      Ignore the devicetree force-awake property and force the PAW3222 into
+      awake/run mode during configuration.
+
+config PAW3222_DIAG_REFERENCE_INIT_SEQUENCE
+    bool "Apply PAW3222 reference initialization sequence for diagnostics"
+    help
+      Apply the public PAW3222 register initialization sequence used by other
+      firmware before normal runtime configuration. This is diagnostic-only and
+      intended to distinguish missing sensor setup from optical/mechanical
+      tracking issues.
+
+config PAW3222_DIAG_12BIT_MODE
+    bool "Enable PAW3222 12-bit delta mode for diagnostics"
+    help
+      Set the PAW3222 mouse option 12-bit mode bit and decode DELTA_X,
+      DELTA_Y, and DELTA_XY_HI as 12-bit signed values.
+
+config PAW3222_DIAG_RAW_BURST_LOG
+    bool "Log raw PAW3222 motion packets for diagnostics"
+    help
+      Log MOTION, DELTA_X, DELTA_Y, DELTA_XY_HI, a second MOTION read, and
+      derived 8-bit/12-bit deltas when sampling the sensor.
+
+config PAW3222_DIAG_LOG_NO_MOTION_DELTAS
+    bool "Log raw delta registers even when MOTION is not set"
+    depends on PAW3222_DIAG_RAW_BURST_LOG
+    help
+      Read and log delta registers even when MOTION bit 7 is not set. This can
+      consume stale/invalid packets and should only be used for diagnostics.
+
+config PAW3222_DIAG_SPLIT_READ
+    bool "Use split SPI register reads with an address-to-data delay"
+    help
+      Hold CS manually, write the register address, wait, then read the data
+      byte. This mirrors conservative PAW3222 read timing more closely than a
+      single SPI transceive.
+
+config PAW3222_DIAG_READ_DELAY_US
+    int "PAW3222 split-read address-to-data delay in microseconds"
+    default 10
+    depends on PAW3222_DIAG_SPLIT_READ
+
+config PAW3222_DIAG_RESET_DELAY_MS
+    int "PAW3222 reset delay in milliseconds"
+    default 50 if PAW3222_DIAG_REFERENCE_INIT_SEQUENCE
+    default 2
+
 endif
