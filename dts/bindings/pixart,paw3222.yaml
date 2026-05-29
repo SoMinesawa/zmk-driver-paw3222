@@ -21,6 +21,14 @@ properties:
     description:
       GPIO connected to the power control pin.
 
+  skip-init-power-cycle:
+    type: boolean
+    description: |
+      Skip the startup power-off/power-on cycle when power-gpios is defined.
+      The driver will still drive the power GPIO active before configuring the
+      sensor. This is useful on boards where cycling only the sensor power rail
+      can leave the sensor in an invalid brownout/backpower state.
+
   res-cpi:
     type: int
     description: |

@@ -88,6 +88,8 @@ endif
 ## Properties
 
 - `irq-gpios`: GPIO connected to the motion pin (required)
+- `power-gpios`: GPIO connected to the power control pin (optional)
+- `skip-init-power-cycle`: Skip the startup sensor power cycle when `power-gpios` is defined (optional, boolean)
 - `res-cpi`: CPI resolution for the sensor (optional)
 - `force-awake`: Initialize the sensor in "force awake" mode (optional, boolean)
 
@@ -184,5 +186,7 @@ endif
 ## プロパティ
 
 - `irq-gpios`: モーションピンに接続されたGPIO（必須）
+- `power-gpios`: 電源制御ピンに接続されたGPIO（任意）
+- `skip-init-power-cycle`: `power-gpios` 定義時に起動時のセンサー電源サイクルをスキップ（任意、ブール値）
 - `res-cpi`: センサーのCPI解像度（任意）
 - `force-awake`: センサーを「強制起動」モードで初期化（任意、ブール値）

@@ -81,6 +81,7 @@ struct paw32xx_config {
     struct gpio_dt_spec power_gpio;
     int16_t res_cpi;
     bool force_awake;
+    bool skip_init_power_cycle;
 };
 
 struct paw32xx_data {
@@ -265,6 +266,29 @@ static int paw32xx_force_cs(const struct device *dev, bool force_low) {
 }
 
 #if DT_INST_NODE_HAS_PROP(0, power_gpios)
+static int paw32xx_power_on(const struct device *dev) {
+    const struct paw32xx_config *cfg = dev->config;
+    int ret;
+
+    if (!gpio_is_ready_dt(&cfg->power_gpio)) {
+        LOG_ERR("%s is not ready", cfg->power_gpio.port->name);
+        return -ENODEV;
+    }
+
+    ret = gpio_pin_configure_dt(&cfg->power_gpio, GPIO_OUTPUT_ACTIVE);
+    if (ret < 0) {
+        LOG_ERR("Power pin configuration failed: %d", ret);
+        return ret;
+    }
+
+    ret = paw32xx_force_cs(dev, false);
+    if (ret < 0) {
+        return ret;
+    }
+
+    return 0;
+}
+
 static int paw32xx_power_cycle(const struct device *dev) {
     const struct paw32xx_config *cfg = dev->config;
     int ret;
@@ -639,7 +663,7 @@ static int paw32xx_init(const struct device *dev) {
 
 #if DT_INST_NODE_HAS_PROP(0, power_gpios)
     // Initialize power GPIO if defined
-    ret = paw32xx_power_cycle(dev);
+    ret = cfg->skip_init_power_cycle ? paw32xx_power_on(dev) : paw32xx_power_cycle(dev);
     if (ret != 0) {
         return ret;
     }
@@ -777,6 +801,7 @@ static int paw32xx_pm_action(const struct device *dev, enum pm_device_action act
         .power_gpio = GPIO_DT_SPEC_INST_GET_OR(n, power_gpios, {0}),                               \
         .res_cpi = DT_INST_PROP_OR(n, res_cpi, -1),                                                \
         .force_awake = DT_INST_PROP(n, force_awake),                                               \
+        .skip_init_power_cycle = DT_INST_PROP(n, skip_init_power_cycle),                            \
     };                                                                                             \
                                                                                                    \
     static struct paw32xx_data paw32xx_data_##n;                                                   \
