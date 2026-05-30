@@ -80,6 +80,7 @@ struct paw32xx_config {
     struct gpio_dt_spec irq_gpio;
     struct gpio_dt_spec power_gpio;
     int16_t res_cpi;
+    uint16_t read_delay_us;
     bool force_awake;
 };
 
@@ -316,6 +317,61 @@ static inline int32_t _sign_extend(uint32_t value, uint8_t index) {
 static int paw32xx_read_reg(const struct device *dev, uint8_t addr, uint8_t *value) {
     const struct paw32xx_config *cfg = dev->config;
     int ret;
+
+    addr &= ~SPI_WRITE;
+
+    if (cfg->read_delay_us > 0) {
+        uint8_t data = 0;
+        struct spi_config spi_config = cfg->spi.config;
+        const struct spi_buf tx_buf = {
+            .buf = &addr,
+            .len = sizeof(addr),
+        };
+        const struct spi_buf_set tx = {
+            .buffers = &tx_buf,
+            .count = 1,
+        };
+        const struct spi_buf rx_buf = {
+            .buf = &data,
+            .len = sizeof(data),
+        };
+        const struct spi_buf_set rx = {
+            .buffers = &rx_buf,
+            .count = 1,
+        };
+
+        spi_config.cs = (struct spi_cs_control){0};
+
+        paw32xx_spi_transaction_begin(dev);
+        ret = paw32xx_force_cs(dev, true);
+        if (ret < 0) {
+            goto split_read_end;
+        }
+
+        ret = spi_write(cfg->spi.bus, &spi_config, &tx);
+        if (ret < 0) {
+            goto split_read_release_cs;
+        }
+
+        k_busy_wait(cfg->read_delay_us);
+
+        ret = spi_read(cfg->spi.bus, &spi_config, &rx);
+        if (ret == 0) {
+            *value = data;
+        }
+
+split_read_release_cs:
+        {
+            int cs_ret = paw32xx_force_cs(dev, false);
+            if (ret == 0 && cs_ret < 0) {
+                ret = cs_ret;
+            }
+        }
+
+split_read_end:
+        paw32xx_spi_transaction_end(dev);
+        return ret;
+    }
 
     const struct spi_buf tx_buf = {
         .buf = &addr,
@@ -776,6 +832,7 @@ static int paw32xx_pm_action(const struct device *dev, enum pm_device_action act
         .irq_gpio = GPIO_DT_SPEC_INST_GET(n, irq_gpios),                                           \
         .power_gpio = GPIO_DT_SPEC_INST_GET_OR(n, power_gpios, {0}),                               \
         .res_cpi = DT_INST_PROP_OR(n, res_cpi, -1),                                                \
+        .read_delay_us = DT_INST_PROP(n, read_delay_us),                                            \
         .force_awake = DT_INST_PROP(n, force_awake),                                               \
     };                                                                                             \
                                                                                                    \

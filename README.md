@@ -88,6 +88,7 @@ endif
 ## Properties
 
 - `irq-gpios`: GPIO connected to the motion pin (required)
+- `read-delay-us`: Use a split SPI read and wait this many microseconds after sending the register address (optional, 0 disables split reads)
 - `res-cpi`: CPI resolution for the sensor (optional)
 - `force-awake`: Initialize the sensor in "force awake" mode (optional, boolean)
 
@@ -184,5 +185,6 @@ endif
 ## プロパティ
 
 - `irq-gpios`: モーションピンに接続されたGPIO（必須）
+- `read-delay-us`: レジスタアドレス送信後に指定マイクロ秒待つ分割SPI readを使用（任意、0で無効）
 - `res-cpi`: センサーのCPI解像度（任意）
 - `force-awake`: センサーを「強制起動」モードで初期化（任意、ブール値）
