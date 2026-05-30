@@ -36,6 +36,14 @@ properties:
       Poll the motion register at this interval in milliseconds in addition to
       the motion interrupt. A value of 0 disables polling.
 
+  read-delay-us:
+    type: int
+    default: 0
+    description: |
+      If non-zero, read registers with a split SPI transaction and wait this
+      many microseconds between the register address write and data read while
+      keeping chip select asserted.
+
   res-cpi:
     type: int
     description: |

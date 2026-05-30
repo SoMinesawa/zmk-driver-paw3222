@@ -91,6 +91,7 @@ endif
 - `power-gpios`: GPIO connected to the power control pin (optional)
 - `skip-init-power-cycle`: Skip the startup sensor power cycle when `power-gpios` is defined (optional, boolean)
 - `poll-interval-ms`: Poll the motion register at this interval in addition to the motion interrupt (optional, 0 disables polling)
+- `read-delay-us`: Use a split SPI read and wait this many microseconds after sending the register address (optional, 0 disables split reads)
 - `res-cpi`: CPI resolution for the sensor (optional)
 - `force-awake`: Initialize the sensor in "force awake" mode (optional, boolean)
 
@@ -190,5 +191,6 @@ endif
 - `power-gpios`: 電源制御ピンに接続されたGPIO（任意）
 - `skip-init-power-cycle`: `power-gpios` 定義時に起動時のセンサー電源サイクルをスキップ（任意、ブール値）
 - `poll-interval-ms`: モーション割り込みに加えて指定間隔でモーションレジスタをポーリング（任意、0で無効）
+- `read-delay-us`: レジスタアドレス送信後に指定マイクロ秒待つ分割SPI readを使用（任意、0で無効）
 - `res-cpi`: センサーのCPI解像度（任意）
 - `force-awake`: センサーを「強制起動」モードで初期化（任意、ブール値）
