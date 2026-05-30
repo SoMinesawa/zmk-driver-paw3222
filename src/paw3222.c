@@ -80,6 +80,7 @@ struct paw32xx_config {
     struct gpio_dt_spec irq_gpio;
     struct gpio_dt_spec power_gpio;
     int16_t res_cpi;
+    uint16_t poll_interval_ms;
     bool force_awake;
     bool skip_init_power_cycle;
 };
@@ -87,6 +88,7 @@ struct paw32xx_config {
 struct paw32xx_data {
     const struct device *dev;
     struct k_work motion_work;
+    struct k_work_delayable poll_work;
     struct gpio_callback motion_cb;
     struct k_timer motion_timer; // Add timer for delayed motion checking
 #if defined(CONFIG_SOC_SERIES_NRF52X)
@@ -459,6 +461,18 @@ static void paw32xx_motion_timer_handler(struct k_timer *timer) {
     k_work_submit(&data->motion_work);
 }
 
+static void paw32xx_poll_work_handler(struct k_work *work) {
+    struct k_work_delayable *dwork = CONTAINER_OF(work, struct k_work_delayable, work);
+    struct paw32xx_data *data = CONTAINER_OF(dwork, struct paw32xx_data, poll_work);
+    const struct paw32xx_config *cfg = data->dev->config;
+
+    k_work_submit(&data->motion_work);
+
+    if (cfg->poll_interval_ms > 0) {
+        k_work_schedule(&data->poll_work, K_MSEC(cfg->poll_interval_ms));
+    }
+}
+
 static void paw32xx_motion_work_handler(struct k_work *work) {
     struct paw32xx_data *data = CONTAINER_OF(work, struct paw32xx_data, motion_work);
     const struct device *dev = data->dev;
@@ -658,6 +672,7 @@ static int paw32xx_init(const struct device *dev) {
     data->dev = dev;
 
     k_work_init(&data->motion_work, paw32xx_motion_work_handler);
+    k_work_init_delayable(&data->poll_work, paw32xx_poll_work_handler);
     // Initialize the timer for delayed motion checks
     k_timer_init(&data->motion_timer, paw32xx_motion_timer_handler, NULL);
 
@@ -700,17 +715,25 @@ static int paw32xx_init(const struct device *dev) {
         return ret;
     }
 
+    if (cfg->poll_interval_ms > 0) {
+        k_work_schedule(&data->poll_work, K_MSEC(cfg->poll_interval_ms));
+    }
+
     return 0;
 }
 
 #ifdef CONFIG_PM_DEVICE
 static int paw32xx_pm_action(const struct device *dev, enum pm_device_action action) {
     const struct paw32xx_config *cfg = dev->config;
+    struct paw32xx_data *data = dev->data;
     int ret;
     uint8_t val;
 
     switch (action) {
     case PM_DEVICE_ACTION_SUSPEND:
+        k_work_cancel_delayable(&data->poll_work);
+        k_timer_stop(&data->motion_timer);
+
         // Disable IRQ interrupt
         ret = paw32xx_interrupt_disable(dev);
         if (ret < 0) {
@@ -735,7 +758,6 @@ static int paw32xx_pm_action(const struct device *dev, enum pm_device_action act
         // Power off the device
         gpio_pin_configure_dt(&cfg->spi.config.cs.gpio, GPIO_INPUT | GPIO_PULL_DOWN);
 #if defined(CONFIG_SOC_SERIES_NRF52X)
-        struct paw32xx_data *data = dev->data;
         nrf_gpio_cfg_input(paw32xx_nrf52_psel_to_pin(data->spim_miso_psel), NRF_GPIO_PIN_PULLDOWN);
         nrf_gpio_cfg_input(paw32xx_nrf52_psel_to_pin(data->spim_sclk_psel), NRF_GPIO_PIN_PULLDOWN);
 #endif
@@ -778,6 +800,10 @@ static int paw32xx_pm_action(const struct device *dev, enum pm_device_action act
             LOG_ERR("Failed to enable IRQ interrupt: %d", ret);
             return ret;
         }
+
+        if (cfg->poll_interval_ms > 0) {
+            k_work_schedule(&data->poll_work, K_MSEC(cfg->poll_interval_ms));
+        }
         break;
 
     default:
@@ -800,6 +826,7 @@ static int paw32xx_pm_action(const struct device *dev, enum pm_device_action act
         .irq_gpio = GPIO_DT_SPEC_INST_GET(n, irq_gpios),                                           \
         .power_gpio = GPIO_DT_SPEC_INST_GET_OR(n, power_gpios, {0}),                               \
         .res_cpi = DT_INST_PROP_OR(n, res_cpi, -1),                                                \
+        .poll_interval_ms = DT_INST_PROP(n, poll_interval_ms),                                      \
         .force_awake = DT_INST_PROP(n, force_awake),                                               \
         .skip_init_power_cycle = DT_INST_PROP(n, skip_init_power_cycle),                            \
     };                                                                                             \

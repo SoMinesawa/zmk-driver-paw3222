@@ -29,6 +29,13 @@ properties:
       sensor. This is useful on boards where cycling only the sensor power rail
       can leave the sensor in an invalid brownout/backpower state.
 
+  poll-interval-ms:
+    type: int
+    default: 0
+    description: |
+      Poll the motion register at this interval in milliseconds in addition to
+      the motion interrupt. A value of 0 disables polling.
+
   res-cpi:
     type: int
     description: |
